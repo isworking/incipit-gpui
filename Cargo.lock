@@ -3055,6 +3055,7 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "incipit",
+ "serde",
  "serde_json",
  "uuid",
 ]

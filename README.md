@@ -14,14 +14,15 @@ Working today:
 - Opens a library from `INCIPIT_LIBRARY` or `~/.inci`, creating it if absent.
 - Lists books with title, authors and series.
 - Imports EPUB files through the system file picker, several at once.
+- Reader: chapters rendered from core's styled text blocks, chapter
+  navigation, day/sepia/night themes, text size controls. Text scrolls.
 
 Not built yet:
 
-- The reader. Paginated chapters, page turns, themes and typography follow the
-  Play Books reading model used by the macOS client.
-- Cover art in the grid. Core can serve the bytes already (`get_assets` plus
-  `get_object`); the card renderer does not load them yet.
-- Search, sorting and collections in the UI.
+- Page-level pagination in the reader (the Swift client has it), page-turn
+  animation.
+- Cover art in the grid, and cover generation for books without one.
+- Search field, sorting and collections in the UI. Core supports all three.
 
 ## Build
 

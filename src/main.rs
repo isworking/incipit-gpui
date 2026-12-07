@@ -7,15 +7,20 @@
 
 use std::{path::PathBuf, sync::Arc};
 
+mod reader;
+
 use gpui::prelude::*;
 use gpui::{
     App, Application, Bounds, Context, IntoElement, PathPromptOptions, Render, SharedString, Window,
     WindowBounds, WindowOptions, div, px, rgb, size,
 };
 use incipit::{
+    epub::text::Block,
     library::{BookQuery, BookSummary, Library},
     storage::fs::FsStorage,
 };
+
+use reader::{Chapter, Theme};
 
 /// Where the library lives: `INCIPIT_LIBRARY` if set, else `~/.inci`.
 fn library_path() -> PathBuf {
@@ -34,11 +39,23 @@ fn open_library(path: &PathBuf) -> Result<Library, String> {
     Library::open(storage).map_err(|e| format!("cannot open {}: {e}", path.display()))
 }
 
+#[derive(Clone)]
+struct OpenBook {
+    summary: BookSummary,
+    volume_id: String,
+    chapters: Vec<(String, String)>, // (title, href)
+    chapter: usize,
+}
+
 struct LibraryView {
     library: Option<Arc<Library>>,
     books: Vec<BookSummary>,
     status: SharedString,
     selected: Option<uuid::Uuid>,
+    reading: Option<OpenBook>,
+    blocks: Vec<Block>,
+    theme: Theme,
+    text_size: f32,
 }
 
 impl LibraryView {
@@ -73,6 +90,10 @@ impl LibraryView {
             books: Vec::new(),
             status: SharedString::from("opening library…"),
             selected: None,
+            reading: None,
+            blocks: Vec::new(),
+            theme: Theme::Day,
+            text_size: 18.0,
         }
     }
 
@@ -156,6 +177,103 @@ impl LibraryView {
         .detach();
     }
 
+    /// Loads a book's first chapter and switches to the reading view.
+    fn open_book(&mut self, book: BookSummary, cx: &mut Context<Self>) {
+        let Some(library) = self.library.clone() else {
+            return;
+        };
+
+        let detail: Result<OpenBook, String> = (|| {
+            let volumes_json = library
+                .list_volumes(book.id)
+                .map_err(|e| e.to_string())?;
+
+            let first = volumes_json.first().ok_or("book has no volume")?;
+
+            let volume = library
+                .get_volume(book.id, first.id)
+                .map_err(|e| e.to_string())?;
+
+            let chapters: Vec<(String, String)> = volume
+                .chapters
+                .iter()
+                .map(|chapter| (chapter.title.clone(), chapter.href.clone()))
+                .collect();
+
+            if chapters.is_empty() {
+                return Err("volume has no chapters".into());
+            }
+
+            Ok(OpenBook {
+                summary: book,
+                volume_id: first.id.to_string(),
+                chapters,
+                chapter: 0,
+            })
+        })();
+
+        match detail {
+            Ok(open) => {
+                self.reading = Some(open);
+                self.load_chapter(cx);
+            }
+            Err(message) => {
+                self.status = SharedString::from(message);
+                cx.notify();
+            }
+        }
+    }
+
+    fn load_chapter(&mut self, cx: &mut Context<Self>) {
+        let (Some(library), Some(open)) = (self.library.clone(), self.reading.clone()) else {
+            return;
+        };
+
+        let Some((_, href)) = open.chapters.get(open.chapter) else {
+            return;
+        };
+
+        let book_id = open.summary.id;
+        let volume_id = open.volume_id.clone();
+        let href = href.clone();
+
+        let loaded = library.get_contents(book_id, volume_id.parse().unwrap_or_default());
+
+        let blocks = match loaded {
+            Ok(contents) => match contents.get(&href) {
+                Some(bytes) => incipit::epub::text::to_blocks(bytes),
+                None => Vec::new(),
+            },
+            Err(e) => {
+                self.status = SharedString::from(format!("cannot read chapter: {e}"));
+                Vec::new()
+            }
+        };
+
+        let chapter = open.chapter;
+        let total = open.chapters.len();
+
+        self.blocks = blocks;
+        self.status = SharedString::from(format!("chapter {}/{total}", chapter + 1));
+
+        cx.notify();
+    }
+
+    fn turn_chapter(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let Some(open) = self.reading.as_mut() else {
+            return;
+        };
+
+        let target = open.chapter as i32 + delta;
+
+        if target < 0 || target as usize >= open.chapters.len() {
+            return;
+        }
+
+        open.chapter = target as usize;
+        self.load_chapter(cx);
+    }
+
     fn card(&self, book: &BookSummary, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.selected == Some(book.id);
 
@@ -181,10 +299,11 @@ impl LibraryView {
             .hover(|style| style.bg(rgb(0x27272a)))
             .on_click(cx.listener({
                 let id = book.id;
+                let summary = book.clone();
 
                 move |view, _, _, cx| {
                     view.selected = Some(id);
-                    cx.notify();
+                    view.open_book(summary.clone(), cx);
                 }
             }))
             .child(
@@ -212,6 +331,17 @@ impl LibraryView {
 
 impl Render for LibraryView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(open) = self.reading.clone() {
+            return self.render_reader(open, cx).into_any_element();
+        }
+
+        self.render_library(cx).into_any_element()
+    }
+}
+
+impl LibraryView {
+    fn render_library(&self, cx: &mut Context<Self>) -> impl IntoElement {
+
         let books = self.books.clone();
 
         let grid: Vec<gpui::AnyElement> = books
@@ -277,6 +407,132 @@ impl Render for LibraryView {
                 },
             ))
     }
+}
+
+impl LibraryView {
+    fn render_reader(&self, open: OpenBook, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let chapter = Chapter {
+            title: self
+                .reading
+                .as_ref()
+                .and_then(|reading| reading.chapters.get(reading.chapter).cloned())
+                .map(|(title, _)| title)
+                .unwrap_or_default(),
+            blocks: self.blocks.clone(),
+        };
+
+        let position = format!("{}/{}", open.chapter + 1, open.chapters.len());
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(theme.background())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(theme.rule())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .id("back")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(theme.rule()))
+                                    .text_color(theme.muted())
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.reading = None;
+                                        cx.notify();
+                                    }))
+                                    .child(div().text_sm().child("‹ Library")),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.foreground())
+                                    .child(SharedString::from(open.summary.title.clone())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted())
+                                    .child(SharedString::from(position)),
+                            )
+                            .child(button("A-", theme, cx, |view, cx| {
+                                view.text_size = (view.text_size - 1.0).max(13.0);
+                                cx.notify();
+                            }))
+                            .child(button("A+", theme, cx, |view, cx| {
+                                view.text_size = (view.text_size + 1.0).min(28.0);
+                                cx.notify();
+                            }))
+                            .child(button(theme.name(), theme, cx, |view, cx| {
+                                view.theme = view.theme.next();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(reader::render_chapter(&chapter, theme, self.text_size))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(theme.rule())
+                    .child(button("‹ Chapter", theme, cx, |view, cx| {
+                        view.turn_chapter(-1, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted())
+                            .child(SharedString::from(self.status.clone())),
+                    )
+                    .child(button("Chapter ›", theme, cx, |view, cx| {
+                        view.turn_chapter(1, cx);
+                    })),
+            )
+    }
+}
+
+fn button(
+    label: &str,
+    theme: Theme,
+    cx: &mut Context<LibraryView>,
+    action: fn(&mut LibraryView, &mut Context<LibraryView>),
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(label.to_string()))
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .cursor_pointer()
+        .hover(move |style| style.bg(theme.rule()))
+        .text_xs()
+        .text_color(theme.muted())
+        .on_click(cx.listener(move |view, _, _, cx| action(view, cx)))
+        .child(SharedString::from(label.to_string()))
 }
 
 fn main() {

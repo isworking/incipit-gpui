@@ -8,5 +8,6 @@ description = "Incipit desktop client built with GPUI"
 [dependencies]
 gpui = "0.2.2"
 incipit = { path = "../incipit/core" }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = "1"
